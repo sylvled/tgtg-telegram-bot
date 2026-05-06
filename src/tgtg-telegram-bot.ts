@@ -89,6 +89,12 @@ class TGTGTelegramBot {
 
     this.loadSessions();
     this.setupBotHandlers();
+
+    // Démarrer le polling si des sessions authentifiées existent déjà
+    const hasAuthenticated = Array.from(this.sessions.values()).some((s) => s.credentials);
+    if (hasAuthenticated) {
+      this.startPolling();
+    }
   }
 
   // ========================================================================
@@ -287,6 +293,13 @@ class TGTGTelegramBot {
         session.credentials.refreshToken = response.data.refresh_token;
         session.credentials.lastRefresh = response.data.last_time_token_refreshed;
 
+        // Trouver le chatId pour sauvegarder la session
+        for (const [chatId, s] of this.sessions) {
+          if (s === session) {
+            this.saveSession(chatId, session);
+            break;
+          }
+        }
         console.log('[✓] Token rafraîchi');
       } catch (error) {
         console.error('[✗] Erreur lors du rafraîchissement du token:', error);
@@ -300,74 +313,73 @@ class TGTGTelegramBot {
 
   private async checkAndNotify(): Promise<void> {
     console.log(`\n[🔍] Vérification en cours... (${new Date().toLocaleTimeString('fr-FR')})`);
-
-    for (const [chatId, session] of this.sessions) {
-      if (!session.credentials) {
-        console.log(`[⊘] ${chatId}: Pas d'authentification`);
-        continue;
-      }
-
-      const items = await this.getFavorites(chatId);
-      if (!items) {
-        console.log(`[✗] ${chatId}: Erreur lors de la récupération des données`);
-        continue;
-      }
-
-      // Filtrer uniquement les favoris
-      const favoriteIds = Array.from(session.favorites.keys());
-      const favoriteItems = items.filter((item) => favoriteIds.includes(item.item.item_id));
-
-      console.log(`[${chatId}] ${favoriteItems.length} favorite(s) trouvé(s)`);
-
-      for (const item of favoriteItems) {
-        const favorite = session.favorites.get(item.item.item_id)!;
-        const wasAvailable = favorite.lastAvailable > 0;
-        const isNowAvailable = item.items_available > 0;
-
-        // Notifier si c'est nouveau
-        if (isNowAvailable && !wasAvailable && session.notificationSettings.onNew) {
-          const message = `🎉 <b>${item.store.store_name}</b>\n` +
-            `📦 ${item.item.display_name}\n` +
-            `✅ <b>${item.items_available} article(s)</b> disponible(s)!`;
-
-          await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
-          console.log(`[📨] ${chatId}: Notification NEW envoyée`);
-        }
-
-        // Notifier si c'est devenu indisponible
-        if (!isNowAvailable && wasAvailable && session.notificationSettings.onSoldOut) {
-          const message = `😢 <b>${item.store.store_name}</b>\n` +
-            `${item.item.display_name}\n` +
-            `❌ Plus disponible`;
-
-          await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
-          console.log(`[📨] ${chatId}: Notification SOLD OUT envoyée`);
-        }
-
-        // Notifier si le stock change
-        const stockDiff = item.items_available - favorite.lastAvailable;
-        if (
-          stockDiff !== 0 &&
-          isNowAvailable &&
-          favorite.lastAvailable > 0 &&
-          session.notificationSettings.onStockChange
-        ) {
-          const change = stockDiff > 0 ? `+${stockDiff}` : `${stockDiff}`;
-          const message = `📊 <b>${item.store.store_name}</b>\n` +
-            `${item.item.display_name}\n` +
-            `Stock: ${change} (maintenant <b>${item.items_available}</b>)`;
-
-          await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
-          console.log(`[📨] ${chatId}: Notification STOCK CHANGE envoyée`);
-        }
-
-        // Mettre à jour l'état
-        favorite.lastAvailable = item.items_available;
-        favorite.lastNotified = Date.now();
-      }
-
-      this.saveSession(chatId, session);
+    for (const [chatId] of this.sessions) {
+      await this.checkAndNotifyForUser(chatId);
     }
+  }
+
+  private async checkAndNotifyForUser(chatId: string): Promise<void> {
+    const session = this.sessions.get(chatId);
+    if (!session) return;
+
+    if (!session.credentials) {
+      console.log(`[⊘] ${chatId}: Pas d'authentification`);
+      return;
+    }
+
+    const items = await this.getFavorites(chatId);
+    if (!items) {
+      console.log(`[✗] ${chatId}: Erreur lors de la récupération des données`);
+      return;
+    }
+
+    const favoriteIds = Array.from(session.favorites.keys());
+    const favoriteItems = items.filter((item) => favoriteIds.includes(item.item.item_id));
+
+    console.log(`[${chatId}] ${favoriteItems.length} favori(s) trouvé(s)`);
+
+    for (const item of favoriteItems) {
+      const favorite = session.favorites.get(item.item.item_id)!;
+
+      // Mettre à jour le nom affiché si on l'a maintenant
+      if (favorite.displayName === favorite.id) {
+        favorite.displayName = item.item.display_name;
+      }
+
+      const wasAvailable = favorite.lastAvailable > 0;
+      const isNowAvailable = item.items_available > 0;
+
+      if (isNowAvailable && !wasAvailable && session.notificationSettings.onNew) {
+        const message = `🎉 <b>${item.store.store_name}</b>\n` +
+          `📦 ${item.item.display_name}\n` +
+          `✅ <b>${item.items_available} article(s)</b> disponible(s)!`;
+        await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
+        console.log(`[📨] ${chatId}: Notification NEW envoyée`);
+      }
+
+      if (!isNowAvailable && wasAvailable && session.notificationSettings.onSoldOut) {
+        const message = `😢 <b>${item.store.store_name}</b>\n` +
+          `${item.item.display_name}\n` +
+          `❌ Plus disponible`;
+        await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
+        console.log(`[📨] ${chatId}: Notification SOLD OUT envoyée`);
+      }
+
+      const stockDiff = item.items_available - favorite.lastAvailable;
+      if (stockDiff !== 0 && isNowAvailable && favorite.lastAvailable > 0 && session.notificationSettings.onStockChange) {
+        const change = stockDiff > 0 ? `+${stockDiff}` : `${stockDiff}`;
+        const message = `📊 <b>${item.store.store_name}</b>\n` +
+          `${item.item.display_name}\n` +
+          `Stock: ${change} (maintenant <b>${item.items_available}</b>)`;
+        await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
+        console.log(`[📨] ${chatId}: Notification STOCK CHANGE envoyée`);
+      }
+
+      favorite.lastAvailable = item.items_available;
+      favorite.lastNotified = Date.now();
+    }
+
+    this.saveSession(chatId, session);
   }
 
   // ========================================================================
@@ -400,6 +412,8 @@ class TGTGTelegramBot {
 
     if (this.pollInterval) {
       clearInterval(this.pollInterval);
+      this.pollInterval = null;
+      this.isPolling = false;
       this.startPolling();
     }
   }
@@ -479,12 +493,19 @@ class TGTGTelegramBot {
       const favoritesIds = Array.from(session.favorites.keys());
 
       if (favoritesIds.length === 0) {
-        await this.bot.sendMessage(
-          chatId,
-          'ℹ️ Tu n\'as pas encore configuré de favoris à surveiller.\n\n' +
-            'Ajoute des favoris avec: /add <item_id>\n' +
-            'Ou marque des favoris dans l\'app TGTG et je les synchroniserai.'
-        );
+        // Afficher les articles disponibles pour aider à choisir quoi surveiller
+        let msg = 'ℹ️ Tu n\'as pas encore de favoris surveillés.\n\n';
+        if (items.length > 0) {
+          msg += '📋 <b>Articles disponibles dans ta zone:</b>\n\n';
+          for (const item of items.slice(0, 20)) {
+            const status = item.items_available > 0 ? '✅' : '⬜';
+            msg += `${status} <b>${item.store.store_name}</b> — ${item.items_available} dispo\n`;
+            msg += `   <code>/add ${item.item.item_id}</code>\n\n`;
+          }
+        } else {
+          msg += 'Aucun article trouvé dans ta zone.';
+        }
+        await this.bot.sendMessage(chatId, msg, { parse_mode: 'HTML' });
         return;
       }
 
@@ -495,10 +516,57 @@ class TGTGTelegramBot {
         const status = item.items_available > 0 ? '✅' : '❌';
         message += `${status} <b>${item.store.store_name}</b>\n`;
         message += `   ${item.item.display_name}\n`;
-        message += `   ${item.items_available} article(s) disponible(s)\n\n`;
+        message += `   ${item.items_available} article(s) disponible(s)\n`;
+        message += `   <code>/remove ${item.item.item_id}</code>\n\n`;
       }
 
       await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
+    });
+
+    // /add <item_id>
+    this.bot.onText(/\/add (.+)/, async (msg, match) => {
+      const chatId = msg.chat.id;
+      const itemId = match![1].trim();
+      const session = this.getOrCreateSession(chatId.toString());
+
+      if (!session.credentials) {
+        await this.bot.sendMessage(chatId, '❌ Tu dois d\'abord te connecter avec /login');
+        return;
+      }
+
+      if (session.favorites.has(itemId)) {
+        await this.bot.sendMessage(chatId, `ℹ️ L'article <code>${itemId}</code> est déjà surveillé.`, { parse_mode: 'HTML' });
+        return;
+      }
+
+      session.favorites.set(itemId, {
+        id: itemId,
+        displayName: itemId,
+        lastAvailable: 0,
+        lastNotified: 0,
+      });
+      this.saveSession(chatId.toString(), session);
+
+      await this.bot.sendMessage(chatId, `✅ Article <code>${itemId}</code> ajouté à la surveillance.`, { parse_mode: 'HTML' });
+
+      if (!this.isPolling) this.startPolling();
+    });
+
+    // /remove <item_id>
+    this.bot.onText(/\/remove (.+)/, async (msg, match) => {
+      const chatId = msg.chat.id;
+      const itemId = match![1].trim();
+      const session = this.getOrCreateSession(chatId.toString());
+
+      if (!session.favorites.has(itemId)) {
+        await this.bot.sendMessage(chatId, `ℹ️ L'article <code>${itemId}</code> n'est pas surveillé.`, { parse_mode: 'HTML' });
+        return;
+      }
+
+      session.favorites.delete(itemId);
+      this.saveSession(chatId.toString(), session);
+
+      await this.bot.sendMessage(chatId, `✅ Article <code>${itemId}</code> retiré de la surveillance.`, { parse_mode: 'HTML' });
     });
 
     // /check
@@ -512,7 +580,7 @@ class TGTGTelegramBot {
       }
 
       await this.bot.sendMessage(chatId, '🔍 Vérification en cours...');
-      await this.checkAndNotify();
+      await this.checkAndNotifyForUser(chatId.toString());
       await this.bot.sendMessage(chatId, '✅ Vérification terminée');
     });
 
