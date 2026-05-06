@@ -1,0 +1,20 @@
+version: '3.8'
+
+services:
+  tgtg-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tgtg-telegram-bot
+    restart: unless-stopped
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      POLL_INTERVAL: ${POLL_INTERVAL:-900}
+      TZ: Europe/Paris
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
