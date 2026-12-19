@@ -8,7 +8,8 @@
     "description": "Bot Telegram pour surveiller Too Good To Go avec polling configurable",
     "dependencies": {
         "axios": "^1.6.5",
-        "node-telegram-bot-api": "^0.63.0"
+        "node-telegram-bot-api": "^0.63.0",
+        "tgtg-client": "^1.0.0"
     },
     "version": "1.0.0",
     "author": "",

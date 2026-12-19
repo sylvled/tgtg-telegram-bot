@@ -1,13 +1,12 @@
-FROM node:20-alpine
+FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY package*.json tsconfig.json ./
-RUN npm ci
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
-COPY src ./src
-RUN npm run build
+COPY src/bot.py src/tgtg_client.py ./
 
 RUN mkdir -p /app/data
 
-CMD ["npm", "start"]
+CMD ["python", "bot.py"]

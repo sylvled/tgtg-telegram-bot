@@ -1,5 +1,5 @@
 import TelegramBot from 'node-telegram-bot-api';
-import axios, { AxiosInstance } from 'axios';
+import { TgtgClient, TgtgClientCredentials, TgtgClientItemResult } from 'tgtg-client';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -9,20 +9,20 @@ import * as path from 'path';
 
 interface Config {
   telegramToken: string;
-  pollInterval: number; // en secondes (défaut 900 = 15 min)
+  pollInterval: number;
   dataDir: string;
 }
 
-interface Credentials {
-  accessToken: string;
-  refreshToken: string;
-  userId: string;
-  lastRefresh: number;
+interface StoredCredentials {
+  accessToken: string | null;
+  refreshToken: string | null;
+  userId: string | null;
+  accessTokenTtl: number;
 }
 
 interface UserSession {
   email: string;
-  credentials?: Credentials;
+  credentials?: StoredCredentials;
   favorites: Map<string, FavoriteStore>;
   notificationSettings: {
     onNew: boolean;
@@ -38,28 +38,15 @@ interface FavoriteStore {
   lastNotified: number;
 }
 
-interface TGTGItem {
-  item: {
-    item_id: string;
-    display_name: string;
-  };
-  store: {
-    store_id: string;
-    store_name: string;
-  };
-  items_available: number;
-  distance?: number;
-}
-
 // ============================================================================
 // CLASSE PRINCIPALE DU BOT
 // ============================================================================
 
 class TGTGTelegramBot {
   private bot: TelegramBot;
-  private tgtgApi: AxiosInstance;
   private config: Config;
   private sessions: Map<string, UserSession> = new Map();
+  private tgtgClients: Map<string, TgtgClient> = new Map();
   private pollInterval: NodeJS.Timeout | null = null;
   private isPolling = false;
 
@@ -70,27 +57,15 @@ class TGTGTelegramBot {
       dataDir: process.env.DATA_DIR || './data',
     };
 
-    // Créer le dossier de données s'il n'existe pas
     if (!fs.existsSync(this.config.dataDir)) {
       fs.mkdirSync(this.config.dataDir, { recursive: true });
     }
 
-    // Initialiser le bot Telegram
     this.bot = new TelegramBot(telegramToken, { polling: true });
-
-    // Initialiser le client TGTG
-    this.tgtgApi = axios.create({
-      baseURL: 'https://apptoogoodtogo.com/api',
-      headers: {
-        'User-Agent': 'TooGoodToGo/24.8.11 (29805) (iPhone/Unknown; iOS 17.5.1; Scale/3.00)',
-        'Content-Type': 'application/json',
-      },
-    });
 
     this.loadSessions();
     this.setupBotHandlers();
 
-    // Démarrer le polling si des sessions authentifiées existent déjà
     const hasAuthenticated = Array.from(this.sessions.values()).some((s) => s.credentials);
     if (hasAuthenticated) {
       this.startPolling();
@@ -115,6 +90,11 @@ class TGTGTelegramBot {
           const chatId = file.replace('session_', '').replace('.json', '');
           session.favorites = new Map(Object.entries(session.favorites || {}));
           this.sessions.set(chatId, session);
+
+          // Recréer le client TgtgClient si credentials existent
+          if (session.credentials && session.email) {
+            this.initTgtgClient(chatId, session.email, session.credentials);
+          }
         }
       });
       console.log(`[✓] ${this.sessions.size} session(s) chargée(s)`);
@@ -154,14 +134,20 @@ class TGTGTelegramBot {
   // AUTHENTIFICATION TGTG
   // ========================================================================
 
+  private initTgtgClient(chatId: string, email: string, credentials: StoredCredentials): void {
+    const client = new TgtgClient({
+      email,
+    });
+    // La librairie gère les credentials en interne, pas besoin de les passer au constructeur
+    this.tgtgClients.set(chatId, client);
+  }
+
   private async initiateTGTGLogin(chatId: number, email: string): Promise<void> {
     try {
       console.log(`[→] Login initié pour ${email}`);
 
-      await this.tgtgApi.post('/auth/v1/requestToken', {
-        device_type: 'UNKNOWN',
-        email: email,
-      });
+      const client = new TgtgClient({ email });
+      const response = await client.requestLoginByEmail();
 
       const session = this.getOrCreateSession(chatId.toString());
       session.email = email;
@@ -181,37 +167,25 @@ class TGTGTelegramBot {
     const session = this.getOrCreateSession(chatId.toString());
 
     if (!session.email) {
-      await this.bot.sendMessage(chatId, '❌ Pas d\'email trouvé. Commence par /login <email>');
+      await this.bot.sendMessage(chatId, '❌ Pas d\'email trouvé. Commence par /login &lt;email&gt;');
       return;
     }
 
     try {
       console.log(`[→] Validation du PIN pour ${session.email}`);
 
-      const response = await this.tgtgApi.post<{
-        access_token: string;
-        refresh_token: string;
-        last_time_token_refreshed: number;
-      }>('/auth/v1/validateToken', {
-        token: pin,
-      });
+      const client = new TgtgClient({ email: session.email });
+      await client.authenticate(pin);
 
-      const { access_token, refresh_token, last_time_token_refreshed } = response.data;
-
-      // Récupérer l'ID utilisateur
-      const userResponse = await this.tgtgApi.get('/account/v1/user', {
-        headers: {
-          Authorization: `Bearer ${access_token}`,
-        },
-      });
-
+      const credentials = client.getCredentials();
       session.credentials = {
-        accessToken: access_token,
-        refreshToken: refresh_token,
-        userId: userResponse.data.user_id,
-        lastRefresh: last_time_token_refreshed,
+        accessToken: credentials.accessToken,
+        refreshToken: credentials.refreshToken,
+        userId: credentials.userId,
+        accessTokenTtl: credentials.accessTokenTtl,
       };
 
+      this.initTgtgClient(chatId.toString(), session.email, session.credentials);
       this.saveSession(chatId.toString(), session);
 
       await this.bot.sendMessage(
@@ -220,10 +194,9 @@ class TGTGTelegramBot {
           `/favorites - Voir tes favoris\n` +
           `/check - Vérifier tout de suite\n` +
           `/settings - Configurer les notifications\n` +
-          `/interval <secondes> - Changer l'intervalle de vérification`
+          `/interval &lt;secondes&gt; - Changer l'intervalle de vérification`
       );
 
-      // Démarrer le polling si ce n'est pas déjà fait
       this.startPolling();
     } catch (error) {
       console.error('[✗] Erreur lors de la validation du PIN:', error);
@@ -235,75 +208,23 @@ class TGTGTelegramBot {
   // RÉCUPÉRATION DES DONNÉES TGTG
   // ========================================================================
 
-  private async getFavorites(chatId: string): Promise<TGTGItem[] | null> {
+  private async getFavorites(chatId: string): Promise<TgtgClientItemResult[] | null> {
     const session = this.getOrCreateSession(chatId);
+    const client = this.tgtgClients.get(chatId);
 
-    if (!session.credentials) {
+    if (!session.credentials || !client) {
       return null;
     }
 
     try {
-      await this.refreshTokenIfNeeded(session);
+      const items = await client.getItems({
+        page_size: 400,
+      });
 
-      const response = await this.tgtgApi.post<{
-        items: TGTGItem[];
-      }>(
-        '/discover/v1/feed',
-        {
-          origin: {
-            latitude: 48.8566,
-            longitude: 2.3522,
-          },
-          radius: 50000,
-          page_size: 400,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${session.credentials.accessToken}`,
-          },
-        }
-      );
-
-      return response.data.items;
+      return items;
     } catch (error) {
       console.error(`[✗] Erreur lors de la récupération des favoris pour ${chatId}:`, error);
       return null;
-    }
-  }
-
-  private async refreshTokenIfNeeded(session: UserSession): Promise<void> {
-    if (!session.credentials) return;
-
-    const now = Date.now() / 1000;
-    const lastRefresh = session.credentials.lastRefresh || 0;
-    const tokenAge = now - lastRefresh;
-
-    // Rafraîchir si le token a plus de 3 heures
-    if (tokenAge > 3 * 3600) {
-      try {
-        const response = await this.tgtgApi.post<{
-          access_token: string;
-          refresh_token: string;
-          last_time_token_refreshed: number;
-        }>('/auth/v1/refreshToken', {
-          refresh_token: session.credentials.refreshToken,
-        });
-
-        session.credentials.accessToken = response.data.access_token;
-        session.credentials.refreshToken = response.data.refresh_token;
-        session.credentials.lastRefresh = response.data.last_time_token_refreshed;
-
-        // Trouver le chatId pour sauvegarder la session
-        for (const [chatId, s] of this.sessions) {
-          if (s === session) {
-            this.saveSession(chatId, session);
-            break;
-          }
-        }
-        console.log('[✓] Token rafraîchi');
-      } catch (error) {
-        console.error('[✗] Erreur lors du rafraîchissement du token:', error);
-      }
     }
   }
 
@@ -341,9 +262,8 @@ class TGTGTelegramBot {
     for (const item of favoriteItems) {
       const favorite = session.favorites.get(item.item.item_id)!;
 
-      // Mettre à jour le nom affiché si on l'a maintenant
       if (favorite.displayName === favorite.id) {
-        favorite.displayName = item.item.display_name;
+        favorite.displayName = item.item.name;
       }
 
       const wasAvailable = favorite.lastAvailable > 0;
@@ -351,7 +271,7 @@ class TGTGTelegramBot {
 
       if (isNowAvailable && !wasAvailable && session.notificationSettings.onNew) {
         const message = `🎉 <b>${item.store.store_name}</b>\n` +
-          `📦 ${item.item.display_name}\n` +
+          `📦 ${item.item.name}\n` +
           `✅ <b>${item.items_available} article(s)</b> disponible(s)!`;
         await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
         console.log(`[📨] ${chatId}: Notification NEW envoyée`);
@@ -359,7 +279,7 @@ class TGTGTelegramBot {
 
       if (!isNowAvailable && wasAvailable && session.notificationSettings.onSoldOut) {
         const message = `😢 <b>${item.store.store_name}</b>\n` +
-          `${item.item.display_name}\n` +
+          `${item.item.name}\n` +
           `❌ Plus disponible`;
         await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
         console.log(`[📨] ${chatId}: Notification SOLD OUT envoyée`);
@@ -369,7 +289,7 @@ class TGTGTelegramBot {
       if (stockDiff !== 0 && isNowAvailable && favorite.lastAvailable > 0 && session.notificationSettings.onStockChange) {
         const change = stockDiff > 0 ? `+${stockDiff}` : `${stockDiff}`;
         const message = `📊 <b>${item.store.store_name}</b>\n` +
-          `${item.item.display_name}\n` +
+          `${item.item.name}\n` +
           `Stock: ${change} (maintenant <b>${item.items_available}</b>)`;
         await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
         console.log(`[📨] ${chatId}: Notification STOCK CHANGE envoyée`);
@@ -392,10 +312,8 @@ class TGTGTelegramBot {
     this.isPolling = true;
     console.log(`[⚙️] Polling démarré: toutes les ${this.config.pollInterval}s`);
 
-    // Première vérification immédiate
     this.checkAndNotify().catch(console.error);
 
-    // Puis périodiquement
     this.pollInterval = setInterval(() => {
       this.checkAndNotify().catch(console.error);
     }, this.config.pollInterval * 1000);
@@ -423,56 +341,49 @@ class TGTGTelegramBot {
   // ========================================================================
 
   private setupBotHandlers(): void {
-    // /start
     this.bot.onText(/\/start/, async (msg) => {
       const chatId = msg.chat.id;
       await this.bot.sendMessage(
         chatId,
         `👋 Bienvenue sur le TGTG Bot!\n\n` +
           `Pour commencer:\n` +
-          `/login <email> - Se connecter avec son compte TGTG\n` +
+          `/login &lt;email&gt; - Se connecter avec son compte TGTG\n` +
           `/help - Voir toutes les commandes`
       );
     });
 
-    // /help
     this.bot.onText(/\/help/, async (msg) => {
       const chatId = msg.chat.id;
       const help = `📋 <b>Commandes disponibles:</b>\n\n` +
         `<b>Authentification:</b>\n` +
-        `/login <email> - Se connecter\n` +
-        `/pin <code> - Valider le code reçu par email\n\n` +
+        `/login &lt;email&gt; - Se connecter\n` +
+        `/pin &lt;code&gt; - Valider le code reçu par email\n\n` +
         `<b>Gestion des favoris:</b>\n` +
         `/favorites - Lister tes favoris TGTG\n` +
-        `/add <id> - Ajouter un favori à surveiller\n` +
-        `/remove <id> - Supprimer un favori\n\n` +
+        `/add &lt;id&gt; - Ajouter un favori à surveiller\n` +
+        `/remove &lt;id&gt; - Supprimer un favori\n\n` +
         `<b>Notifications:</b>\n` +
         `/check - Vérifier tout de suite\n` +
         `/settings - Configurer les notifications\n\n` +
         `<b>Configuration:</b>\n` +
-        `/interval <secondes> - Changer l'intervalle de polling\n` +
+        `/interval &lt;secondes&gt; - Changer l'intervalle de polling\n` +
         `/status - Voir le statut du bot`;
 
       await this.bot.sendMessage(chatId, help, { parse_mode: 'HTML' });
     });
 
-    // /login <email>
     this.bot.onText(/\/login (.+)/, async (msg, match) => {
       const chatId = msg.chat.id;
       const email = match![1];
-
       await this.initiateTGTGLogin(chatId, email);
     });
 
-    // /pin <code>
     this.bot.onText(/\/pin (.+)/, async (msg, match) => {
       const chatId = msg.chat.id;
       const pin = match![1];
-
       await this.completeTGTGLogin(chatId, pin);
     });
 
-    // /favorites
     this.bot.onText(/\/favorites/, async (msg) => {
       const chatId = msg.chat.id;
       const session = this.getOrCreateSession(chatId.toString());
@@ -489,11 +400,9 @@ class TGTGTelegramBot {
         return;
       }
 
-      // Récupérer les favoris TGTG de l'utilisateur
       const favoritesIds = Array.from(session.favorites.keys());
 
       if (favoritesIds.length === 0) {
-        // Afficher les articles disponibles pour aider à choisir quoi surveiller
         let msg = 'ℹ️ Tu n\'as pas encore de favoris surveillés.\n\n';
         if (items.length > 0) {
           msg += '📋 <b>Articles disponibles dans ta zone:</b>\n\n';
@@ -515,7 +424,7 @@ class TGTGTelegramBot {
       for (const item of trackedItems) {
         const status = item.items_available > 0 ? '✅' : '❌';
         message += `${status} <b>${item.store.store_name}</b>\n`;
-        message += `   ${item.item.display_name}\n`;
+        message += `   ${item.item.name}\n`;
         message += `   ${item.items_available} article(s) disponible(s)\n`;
         message += `   <code>/remove ${item.item.item_id}</code>\n\n`;
       }
@@ -523,7 +432,6 @@ class TGTGTelegramBot {
       await this.bot.sendMessage(chatId, message, { parse_mode: 'HTML' });
     });
 
-    // /add <item_id>
     this.bot.onText(/\/add (.+)/, async (msg, match) => {
       const chatId = msg.chat.id;
       const itemId = match![1].trim();
@@ -552,7 +460,6 @@ class TGTGTelegramBot {
       if (!this.isPolling) this.startPolling();
     });
 
-    // /remove <item_id>
     this.bot.onText(/\/remove (.+)/, async (msg, match) => {
       const chatId = msg.chat.id;
       const itemId = match![1].trim();
@@ -569,7 +476,6 @@ class TGTGTelegramBot {
       await this.bot.sendMessage(chatId, `✅ Article <code>${itemId}</code> retiré de la surveillance.`, { parse_mode: 'HTML' });
     });
 
-    // /check
     this.bot.onText(/\/check/, async (msg) => {
       const chatId = msg.chat.id;
       const session = this.getOrCreateSession(chatId.toString());
@@ -584,7 +490,6 @@ class TGTGTelegramBot {
       await this.bot.sendMessage(chatId, '✅ Vérification terminée');
     });
 
-    // /interval <secondes>
     this.bot.onText(/\/interval (\d+)/, async (msg, match) => {
       const chatId = msg.chat.id;
       const newInterval = parseInt(match![1], 10);
@@ -602,7 +507,6 @@ class TGTGTelegramBot {
       );
     });
 
-    // /status
     this.bot.onText(/\/status/, async (msg) => {
       const chatId = msg.chat.id;
       const session = this.getOrCreateSession(chatId.toString());
@@ -617,7 +521,6 @@ class TGTGTelegramBot {
       await this.bot.sendMessage(chatId, status, { parse_mode: 'HTML' });
     });
 
-    // /settings
     this.bot.onText(/\/settings/, async (msg) => {
       const chatId = msg.chat.id;
       const session = this.getOrCreateSession(chatId.toString());
@@ -649,7 +552,7 @@ if (!token) {
   process.exit(1);
 }
 
-const pollInterval = parseInt(process.env.POLL_INTERVAL || '900', 10); // 15 min par défaut
+const pollInterval = parseInt(process.env.POLL_INTERVAL || '900', 10);
 
 const bot = new TGTGTelegramBot(token, pollInterval);
 bot.start();
